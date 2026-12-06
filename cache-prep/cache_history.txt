@@ -1,0 +1,33 @@
+﻿dec562e  2026-11-25  Keep weekOf and evergreen in the available-dishes cache
+6cb30be  2026-11-25  Keep weekOf and evergreen in the available-dishes cache
+b118c09  2026-11-25  Sflanding 251 switch frontend menu to consume the week of field (#78)
+34919ea  2026-11-25  Sflanding 251 switch frontend menu to consume the week of field (#78)
+3de953e  2026-11-14  Subscription auto-assign + weekly auto-charge billing (202 / 231 / 223) (#52)
+e263d8f  2026-10-30  add on category (#38)
+2dd9cdf  2026-10-30  add on category (#38)
+5e09683  2026-10-29  Develop -> main (#37)
+f145471  2026-10-26  Expert profile pages at /experts/<slug> from List of RDs (SFLANDING-120) (#31)
+c90fe16  2026-10-16  Merge main into integration/storefront-auth
+ca8b0a8  2026-10-08  Quiz email personalization, order confirmation details, and misc fixes (#22)
+d5b039e  2026-08-28  mirror new meal modal
+9c32939  2026-08-26  Merge branch 'main' into integration/storefront-auth
+eb1c086  2026-08-26  optimize dish image cache
+c67b6c4  2026-08-25  Merge branch 'main' into integration/storefront-auth
+195b786  2026-08-25  optimize dish cache
+7cffde9  2026-08-24  Merge branch 'main' into integration/storefront-auth
+f5dc4b3  2026-08-24  load exclude from subscriptions items as well
+7a0ae71  2026-08-07  Removed unnecessary images cache
+3cb6a42  2026-08-06  refactor cache schedule
+ec034f1  2026-08-06  Added Order Confirmation Email and Allergy Search Optimization - Used Dice Sorenson String Bigram + Levenshtein Alg to optimize search - Added mandrill client for transactional email sending for order confirmation - Added AvailableDishImagesCacheManager to store dish images locally instead polling airtable when sending order confirmation email
+411648c  2026-07-20  Storefront: legacy-style homepage/header/quiz, ported 24 legacy pages, guest checkout pricing fix, 2.9% card fee (date-gated), dashboard billing, newsletter/contact endpoints
+8341139  2026-04-18  show full list of ingredients on meal card
+ee1d0f9  2026-04-18  Add # of Parts field from Weekly Menu to dishes cache and pass through to Open Orders on ADD_DISH
+754c35d  2026-03-30  fix cache bugs
+4c099b4  2026-03-30  improve allergy and alldates
+e0962b6  2026-03-30  cache available dishes
+7e9884d  2026-03-21  display delivery fee
+8f5fd15  2025-12-07  add dish variants cache file saving
+193ca42  2025-12-07  remove ingredient cache from commit
+a95caff  2025-09-05  add logger
+867c88b  2025-08-25  rename cache manager
+eb054be  2025-08-10  changes for 0810

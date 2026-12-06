@@ -1,0 +1,2019 @@
+=== AGENTS.md (lines 72-79) ===
+### Caching
+
+Airtable-derived data is cached in memory, with `backend/cache/*.json` as a warm-start seed. The cache managers live in `backend/cache/`.
+
+- Caches **have no TTL**. Only three things refresh them: server startup, a nightly 3am ET job (`scheduleNightlyCacheRefresh()`), and `POST /api/refresh-cache` (requires the internal key). A customer request never triggers a rebuild.
+- Dish images are downloaded to `backend/cache/images/` and served at `/dish-images/`, because Airtable attachment URLs are signed and expire.
+- If you change the shape of cached data, bump `CACHE_SCHEMA_VERSION` in its cache manager so every box discards the old seed (the `*.json` seeds are git-ignored and live on each server). Managers without a version need their `backend/cache/*.json` deleted on each box and a restart; otherwise a stale seed is loaded.
+- The design assumes a single `node server.js` process.
+
+=== backend/cache/AvailableDishesCacheManager.js ===
+const fs = require('fs').promises;
+const path = require('path');
+const { logger } = require('../utils/logger');
+
+// Bump whenever a cached dish's shape changes, so an old seed file is rebuilt instead of loaded.
+const CACHE_SCHEMA_VERSION = '1.3';
+
+class AvailableDishesCacheManager {
+    constructor(cacheFilePath = './cache/available-dishes-cache.json') {
+        this.cacheFilePath = path.resolve(cacheFilePath);
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        this.saveTimeout = null;
+    }
+
+    async loadCacheFromFile() {
+        try {
+            logger.info('Loading available dishes cache from file');
+
+            try {
+                await fs.access(this.cacheFilePath);
+            } catch (error) {
+                logger.info('No cache file found, will create new one');
+                return {};
+            }
+
+            const cacheData = await fs.readFile(this.cacheFilePath, 'utf8');
+            const parsedCache = JSON.parse(cacheData);
+
+            if (!parsedCache.lastUpdated || !parsedCache.dishes) {
+                logger.warn('Invalid cache structure, will rebuild');
+                return {};
+            }
+
+            if (parsedCache.version !== CACHE_SCHEMA_VERSION) {
+                logger.info('Cache schema outdated, will rebuild', {
+                    found: parsedCache.version, expected: CACHE_SCHEMA_VERSION
+                });
+                return {};
+            }
+
+            this.memoryCache = { ...parsedCache.dishes };
+            this.lastLoaded = new Date();
+
+            logger.info('Loaded available dishes from cache', {
+                dishCount: Object.keys(this.memoryCache).length,
+                lastUpdated: this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) + ' EST'
+            });
+            return this.memoryCache;
+
+        } catch (error) {
+            logger.error('Error loading cache from file', { error: error.message });
+            return {};
+        }
+    }
+
+    async saveCacheToFile() {
+        try {
+            const now = new Date();
+            const estTime = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+
+            const cacheData = {
+                lastUpdated: estTime.toISOString(),
+                version: CACHE_SCHEMA_VERSION,
+                dishes: { ...this.memoryCache }
+            };
+
+            const tempFilePath = this.cacheFilePath + '.tmp';
+            await fs.writeFile(tempFilePath, JSON.stringify(cacheData, null, 2), 'utf8');
+            await fs.rename(tempFilePath, this.cacheFilePath);
+
+            this.lastLoaded = now;
+            logger.info('Saved available dishes to cache file', {
+                dishCount: Object.keys(this.memoryCache).length
+            });
+
+        } catch (error) {
+            logger.error('Error saving cache to file', { error: error.message });
+            try {
+                await fs.unlink(this.cacheFilePath + '.tmp');
+            } catch (cleanupError) {
+                // Ignore cleanup errors
+            }
+        }
+    }
+
+    get(dishKey) {
+        return this.memoryCache[dishKey] || null;
+    }
+
+    getAll() {
+        return Object.values(this.memoryCache);
+    }
+
+    // deferSave callers must call saveCacheToFile() themselves. Each save serializes the
+    // whole cache, so a rebuild loop slower than the debounce window below would otherwise
+    // rewrite the entire file once per dish.
+    set(dishKey, data, { deferSave = false } = {}) {
+        this.memoryCache[dishKey] = {
+            dishId: data.dishId,
+            itemName: data.itemName,
+            mealType: data.mealType,
+            originalIngredients: data.originalIngredients,
+            imageUrl: data.imageUrl,
+            isCore: data.isCore,
+            totalOriginalVeggie: data.totalOriginalVeggie,
+            price: data.price,
+            parts: data.parts,
+            excludeFromSubscriptions: data.excludeFromSubscriptions || false,
+            // Added for the per-dish calorie/macro feature (Oct 2026) — this
+            // whitelist silently drops anything not listed here on every
+            // cache write, which already cost a long debugging session once
+            // when a field got added elsewhere but not here. Check this list
+            // first if a new dish field isn't showing up after a cache clear.
+            skipPortioning: data.skipPortioning || false,
+            skipPortioningNutrition: data.skipPortioningNutrition ?? null,
+            addOnCategories: data.addOnCategories || [],
+            weekOf: data.weekOf || null,
+            evergreen: Boolean(data.evergreen)
+        };
+
+        if (deferSave) {
+            return;
+        }
+
+        if (this.saveTimeout) {
+            clearTimeout(this.saveTimeout);
+        }
+        this.saveTimeout = setTimeout(async () => {
+            try {
+                await this.saveCacheToFile();
+            } catch (error) {
+                logger.warn('Auto-save failed', { error: error.message });
+            }
+        }, 1000);
+    }
+
+    async setBatch(dishesMap) {
+        for (const [dishKey, data] of Object.entries(dishesMap)) {
+            this.set(dishKey, data, { deferSave: true });
+        }
+        await this.saveCacheToFile();
+    }
+
+    getStats() {
+        const lastUpdatedEST = this.lastLoaded ?
+            this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) : null;
+
+        return {
+            totalDishes: Object.keys(this.memoryCache).length,
+            lastUpdated: this.lastLoaded,
+            lastUpdatedEST: lastUpdatedEST,
+            ageHours: this.lastLoaded ? Math.round((Date.now() - this.lastLoaded.getTime()) / (60 * 60 * 1000)) : null,
+        };
+    }
+
+    async clear() {
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        try {
+            await fs.unlink(this.cacheFilePath);
+            logger.info('Cache file deleted');
+        } catch (error) {
+            // File might not exist, that's okay
+        }
+    }
+}
+
+module.exports = AvailableDishesCacheManager;
+
+=== backend/cache/AvailableVariantsCacheManager.js ===
+const fs = require('fs').promises;
+const path = require('path');
+const { logger } = require('../utils/logger');
+
+// Raw Variants table (Availability = TRUE()), trimmed down to the fields
+// actually read downstream and keyed by ingredientId instead of kept as a
+// flat array of full Airtable records.
+//
+// Some ingredients have more than one variant record — e.g. a regular vs. a
+// premium/organic option, or separate records per meal type (a "Scrambled
+// Eggs" record applicable to Breakfast only vs. one for Lunch/Dinner, each
+// with different pricing/type). Collapsing those to one entry per ingredient
+// would silently pick one and drop the other, so collisions are kept under
+// suffixed keys (`${ingredientId}-1`, `${ingredientId}-2`, ...) rather than
+// overwritten. getEntries()/get() walk that chain and, when a meal type is
+// given, prefer whichever entry's `applicableTo` actually includes it.
+class AvailableVariantsCacheManager {
+    constructor(cacheFilePath = './cache/available-variants-cache.json') {
+        this.cacheFilePath = path.resolve(cacheFilePath);
+        this.memoryCache = {}; // key (ingredientId, or ingredientId-N) -> trimmed entry
+        this.lastLoaded = null;
+    }
+
+    async loadCacheFromFile() {
+        try {
+            logger.info('Loading available variants cache from file');
+
+            try {
+                await fs.access(this.cacheFilePath);
+            } catch (error) {
+                logger.info('No available variants cache file found, will create new one');
+                return {};
+            }
+
+            const cacheData = await fs.readFile(this.cacheFilePath, 'utf8');
+            const parsedCache = JSON.parse(cacheData);
+
+            if (!parsedCache.lastUpdated || !parsedCache.variants) {
+                logger.warn('Invalid available variants cache structure, will rebuild');
+                return {};
+            }
+
+            this.memoryCache = { ...parsedCache.variants };
+            this.lastLoaded = new Date();
+
+            logger.info('Loaded available variants from cache', {
+                entryCount: Object.keys(this.memoryCache).length,
+                lastUpdated: this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) + ' EST'
+            });
+            return this.memoryCache;
+
+        } catch (error) {
+            logger.error('Error loading available variants cache from file', { error: error.message });
+            return {};
+        }
+    }
+
+    async saveCacheToFile() {
+        try {
+            const now = new Date();
+            const estTime = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+
+            const cacheData = {
+                lastUpdated: estTime.toISOString(),
+                version: '1.0',
+                variants: { ...this.memoryCache }
+            };
+
+            const tempFilePath = this.cacheFilePath + '.tmp';
+            await fs.writeFile(tempFilePath, JSON.stringify(cacheData, null, 2), 'utf8');
+            await fs.rename(tempFilePath, this.cacheFilePath);
+
+            this.lastLoaded = now;
+            logger.info('Saved available variants to cache file', {
+                entryCount: Object.keys(this.memoryCache).length
+            });
+
+        } catch (error) {
+            logger.error('Error saving available variants cache to file', { error: error.message });
+            try {
+                await fs.unlink(this.cacheFilePath + '.tmp');
+            } catch (cleanupError) {
+                // Ignore cleanup errors
+            }
+        }
+    }
+
+    /**
+     * All variant entries for one ingredient, in the order they were built
+     * (ingredientId, then ingredientId-1, ingredientId-2, ...). Usually one
+     * entry; more than one when the ingredient has multiple variant records.
+     */
+    getEntries(ingredientId) {
+        const entries = [];
+        if (!ingredientId) return entries;
+        let key = ingredientId;
+        let suffix = 0;
+        while (this.memoryCache[key] !== undefined) {
+            entries.push(this.memoryCache[key]);
+            suffix += 1;
+            key = `${ingredientId}-${suffix}`;
+        }
+        return entries;
+    }
+
+    /**
+     * Single best entry for one ingredient. When applicableTo (a meal type)
+     * is given and more than one entry exists, prefers whichever entry's
+     * `applicableTo` list actually includes it; otherwise returns the first
+     * entry found. Returns null if the ingredient has no variant at all.
+     */
+    get(ingredientId, applicableTo) {
+        const entries = this.getEntries(ingredientId);
+        if (entries.length === 0) return null;
+        if (applicableTo) {
+            const match = entries.find(e => (e.applicableTo || []).includes(applicableTo));
+            if (match) return match;
+        }
+        return entries[0];
+    }
+
+    /** Every cached entry, flattened — used to scan by meal type. */
+    getAll() {
+        return Object.values(this.memoryCache);
+    }
+
+    /**
+     * Replace the entire cache with a fresh set of variant records from
+     * Airtable, trimming each down to the fields used downstream and fanning
+     * a record out under every ingredient it links to.
+     */
+    async setAll(rawVariantRecords) {
+        const next = {};
+        for (const record of rawVariantRecords) {
+            const f = record.fields || {};
+            const entryBase = {
+                variantType: f['Variant Type'] || null,
+                applicableTo: f['Applicable to'] || [],
+                priceSubscription: f['Price (Subscription)'] ?? null,
+                priceALaCarte: f['Price (A la carte)'] ?? null,
+                premium: f['Premium'] || null,
+                proteinType: f['Final Protein Type (dish algo)'] || null,
+                flavorType: f['Flavor Type'] || null,
+                variantName: f['Variant Name'] || null,
+            };
+
+            for (const ingredientId of f['Ingredient'] || []) {
+                let key = ingredientId;
+                let suffix = 0;
+                while (next[key] !== undefined) {
+                    suffix += 1;
+                    key = `${ingredientId}-${suffix}`;
+                }
+                next[key] = { ingredientId, ...entryBase };
+            }
+        }
+
+        this.memoryCache = next;
+        await this.saveCacheToFile();
+    }
+
+    getStats() {
+        const lastUpdatedEST = this.lastLoaded ?
+            this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) : null;
+
+        return {
+            totalVariants: Object.keys(this.memoryCache).length,
+            lastUpdated: this.lastLoaded,
+            lastUpdatedEST: lastUpdatedEST,
+            ageHours: this.lastLoaded ? Math.round((Date.now() - this.lastLoaded.getTime()) / (60 * 60 * 1000)) : null,
+        };
+    }
+
+    async clear() {
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        try {
+            await fs.unlink(this.cacheFilePath);
+            logger.info('Available variants cache file deleted');
+        } catch (error) {
+            // File might not exist
+        }
+    }
+}
+
+module.exports = AvailableVariantsCacheManager;
+
+=== backend/cache/DeliveryFeeCacheManager.js ===
+const fs = require('fs').promises;
+const path = require('path');
+const { logger } = require('../utils/logger');
+
+class DeliveryFeeCacheManager {
+    constructor(cacheFilePath = './cache/delivery-fee-cache.json') {
+        this.cacheFilePath = path.resolve(cacheFilePath);
+        this.memoryCache = {}; // { "zip | day | time": cost }
+        this.lastLoaded = null;
+    }
+
+    async loadCacheFromFile() {
+        try {
+            logger.info('Loading delivery fee cache from file');
+
+            try {
+                await fs.access(this.cacheFilePath);
+            } catch (error) {
+                logger.info('No delivery fee cache file found, will create new one');
+                return {};
+            }
+
+            const cacheData = await fs.readFile(this.cacheFilePath, 'utf8');
+            const parsedCache = JSON.parse(cacheData);
+
+            if (!parsedCache.lastUpdated || !parsedCache.fees) {
+                logger.warn('Invalid delivery fee cache structure, will rebuild');
+                return {};
+            }
+
+            this.memoryCache = { ...parsedCache.fees };
+            this.lastLoaded = new Date();
+
+            logger.info('Loaded delivery fees from cache', {
+                entryCount: Object.keys(this.memoryCache).length,
+                lastUpdated: this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) + ' EST'
+            });
+            return this.memoryCache;
+
+        } catch (error) {
+            logger.error('Error loading delivery fee cache from file', { error: error.message });
+            return {};
+        }
+    }
+
+    async saveCacheToFile() {
+        try {
+            const now = new Date();
+            const estTime = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+
+            const cacheData = {
+                lastUpdated: estTime.toISOString(),
+                version: '1.0',
+                fees: { ...this.memoryCache }
+            };
+
+            const tempFilePath = this.cacheFilePath + '.tmp';
+            await fs.writeFile(tempFilePath, JSON.stringify(cacheData, null, 2), 'utf8');
+            await fs.rename(tempFilePath, this.cacheFilePath);
+
+            this.lastLoaded = now;
+            logger.info('Saved delivery fees to cache file', {
+                entryCount: Object.keys(this.memoryCache).length
+            });
+
+        } catch (error) {
+            logger.error('Error saving delivery fee cache to file', { error: error.message });
+            try {
+                await fs.unlink(this.cacheFilePath + '.tmp');
+            } catch (cleanupError) {
+                // Ignore cleanup errors
+            }
+        }
+    }
+
+    /**
+     * Get the full fees map from cache. Returns null if cache is empty — never
+     * expires on its own; only clear()/setAll() change that (nightly refresh
+     * or an explicit /api/refresh-cache call).
+     */
+    getAll() {
+        if (Object.keys(this.memoryCache).length === 0) {
+            return null;
+        }
+        return { ...this.memoryCache };
+    }
+
+    /**
+     * Get a single fee by key. Returns the cost or null if not found.
+     */
+    get(key) {
+        if (Object.keys(this.memoryCache).length === 0) {
+            return null;
+        }
+        return this.memoryCache[key] !== undefined ? this.memoryCache[key] : null;
+    }
+
+    /**
+     * Replace the entire cache with a fresh fees map from Airtable.
+     */
+    async setAll(feesMap) {
+        this.memoryCache = { ...feesMap };
+        await this.saveCacheToFile();
+    }
+
+    getStats() {
+        const lastUpdatedEST = this.lastLoaded ?
+            this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) : null;
+
+        return {
+            totalEntries: Object.keys(this.memoryCache).length,
+            lastUpdated: this.lastLoaded,
+            lastUpdatedEST: lastUpdatedEST,
+            ageHours: this.lastLoaded ? Math.round((Date.now() - this.lastLoaded.getTime()) / (60 * 60 * 1000)) : null,
+        };
+    }
+
+    async clear() {
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        try {
+            await fs.unlink(this.cacheFilePath);
+            logger.info('Delivery fee cache file deleted');
+        } catch (error) {
+            // File might not exist
+        }
+    }
+}
+
+module.exports = DeliveryFeeCacheManager;
+
+=== backend/cache/DishVariantsCacheManager.js ===
+const fs = require('fs').promises;
+const path = require('path');
+const { logger } = require('../utils/logger');
+
+// Bump whenever a cached option's shape changes so an older build's file is discarded, not served.
+const CACHE_SCHEMA_VERSION = '1.2';
+
+class DishVariantsCacheManager {
+    constructor(cacheFilePath = './cache/dish-variants-cache.json') {
+        this.cacheFilePath = path.resolve(cacheFilePath);
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        this.saveTimeout = null; // To store the timeout ID for debounced saving
+    }
+
+    /**
+     * Load cache from file and populate memory cache
+     */
+    async loadCacheFromFile() {
+        try {
+            logger.info('Loading dish variants cache from file');
+
+            // Check if cache file exists
+            try {
+                await fs.access(this.cacheFilePath);
+            } catch (error) {
+                logger.info('No cache file found, will create new one');
+                return {};
+            }
+
+            const cacheData = await fs.readFile(this.cacheFilePath, 'utf8');
+            const parsedCache = JSON.parse(cacheData);
+
+            // Validate cache structure
+            if (!parsedCache.lastUpdated || !parsedCache.variants) {
+                logger.warn('Invalid cache structure, will rebuild');
+                return {};
+            }
+
+            if (parsedCache.version !== CACHE_SCHEMA_VERSION) {
+                logger.info('Cache schema outdated, will rebuild', {
+                    found: parsedCache.version, expected: CACHE_SCHEMA_VERSION
+                });
+                return {};
+            }
+
+            // Load into memory cache
+            this.memoryCache = { ...parsedCache.variants };
+            this.lastLoaded = new Date();
+
+            logger.info('Loaded dish variants from cache', {
+                variantCount: Object.keys(this.memoryCache).length,
+                lastUpdated: this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) + ' EST'
+            });
+            return this.memoryCache;
+
+        } catch (error) {
+            logger.error('Error loading cache from file', { error: error.message });
+            return {};
+        }
+    }
+
+    /**
+     * Save current memory cache to file
+     */
+    async saveCacheToFile() {
+        try {
+            // Get current time in EST
+            const now = new Date();
+            const estTime = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+
+            const cacheData = {
+                lastUpdated: estTime.toISOString(),
+                version: CACHE_SCHEMA_VERSION,
+                variants: { ...this.memoryCache }
+            };
+
+            // Write to temporary file first (atomic operation)
+            const tempFilePath = this.cacheFilePath + '.tmp';
+            await fs.writeFile(tempFilePath, JSON.stringify(cacheData, null, 2), 'utf8');
+
+            // Rename temp file to actual cache file (atomic on most systems)
+            await fs.rename(tempFilePath, this.cacheFilePath);
+
+            this.lastLoaded = now;
+            logger.info('Saved dish variants to cache file', {
+                variantCount: Object.keys(this.memoryCache).length
+            });
+
+        } catch (error) {
+            logger.error('Error saving cache to file', { error: error.message });
+            // Clean up temp file if it exists
+            try {
+                await fs.unlink(this.cacheFilePath + '.tmp');
+            } catch (cleanupError) {
+                // Ignore cleanup errors
+            }
+        }
+    }
+
+    /**
+     * Get dish variant from cache (memory first, then file)
+     */
+    get(dishKey) {
+        return this.memoryCache[dishKey] || null;
+    }
+
+    /**
+     * Set dish variant in memory cache
+     */
+    set(dishKey, data) {
+        this.memoryCache[dishKey] = {
+            sauceOptions: data.sauceOptions,
+            veggieOptions: data.veggieOptions,
+            starchOptions: data.starchOptions,
+            proteinOptions: data.proteinOptions,
+            garnishOptions: data.garnishOptions
+        };
+
+        // Auto-save to file after a short delay (debounced)
+        if (this.saveTimeout) {
+            clearTimeout(this.saveTimeout);
+        }
+        this.saveTimeout = setTimeout(async () => {
+            try {
+                await this.saveCacheToFile();
+            } catch (error) {
+                logger.warn('Auto-save failed', { error: error.message });
+            }
+        }, 1000); // Save after 1 second of inactivity
+    }
+
+    /**
+     * Add multiple dish variants to cache
+     */
+    setBatch(dishVariantsMap) {
+        for (const [dishKey, data] of Object.entries(dishVariantsMap)) {
+            this.set(dishKey, data);
+        }
+    }
+
+    /**
+     * Get cache statistics
+     */
+    getStats() {
+        const lastUpdatedEST = this.lastLoaded ?
+            this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) : null;
+
+        return {
+            totalVariants: Object.keys(this.memoryCache).length,
+            lastUpdated: this.lastLoaded,
+            lastUpdatedEST: lastUpdatedEST,
+            ageHours: this.lastLoaded ? Math.round((Date.now() - this.lastLoaded.getTime()) / (60 * 60 * 1000)) : null,
+        };
+    }
+
+    /**
+     * Clear all caches (memory and file)
+     */
+    async clear() {
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        try {
+            await fs.unlink(this.cacheFilePath);
+            logger.info('Cache file deleted');
+        } catch (error) {
+            // File might not exist, that's okay
+        }
+    }
+}
+
+module.exports = DishVariantsCacheManager;
+
+=== backend/cache/IngredientCacheManager.js ===
+const fs = require('fs').promises;
+const path = require('path');
+const { logger } = require('../utils/logger');
+
+class IngredientCacheManager {
+    constructor(cacheFilePath = './cache/ingredient-cache.json') {
+        this.cacheFilePath = path.resolve(cacheFilePath);
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        this.saveTimeout = null; // To store the timeout ID for debounced saving
+    }
+
+    /**
+     * Load cache from file and populate memory cache
+     */
+    async loadCacheFromFile() {
+        try {
+            logger.info('Loading ingredient cache from file');
+
+            // Check if cache file exists
+            try {
+                await fs.access(this.cacheFilePath);
+            } catch (error) {
+                logger.info('No cache file found, will create new one');
+                return {};
+            }
+
+            const cacheData = await fs.readFile(this.cacheFilePath, 'utf8');
+            const parsedCache = JSON.parse(cacheData);
+
+            // Validate cache structure
+            if (!parsedCache.lastUpdated || !parsedCache.ingredients) {
+                logger.warn('Invalid cache structure, will rebuild');
+                return {};
+            }
+
+            // Load into memory cache
+            this.memoryCache = { ...parsedCache.ingredients };
+            this.lastLoaded = new Date();
+
+            logger.info('Loaded ingredients from cache', {
+                ingredientCount: Object.keys(this.memoryCache).length,
+                lastUpdated: this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) + ' EST'
+            });
+            return this.memoryCache;
+
+        } catch (error) {
+            logger.error('Error loading cache from file', { error: error.message });
+            return {};
+        }
+    }
+
+    /**
+     * Save current memory cache to file
+     */
+    async saveCacheToFile() {
+        try {
+            // Get current time in EST
+            const now = new Date();
+            const estTime = new Date(now.toLocaleString("en-US", { timeZone: "America/New_York" }));
+
+            const cacheData = {
+                lastUpdated: estTime.toISOString(),
+                version: '1.0',
+                ingredients: { ...this.memoryCache }
+            };
+
+            // Write to temporary file first (atomic operation)
+            const tempFilePath = this.cacheFilePath + '.tmp';
+            await fs.writeFile(tempFilePath, JSON.stringify(cacheData, null, 2), 'utf8');
+
+            // Rename temp file to actual cache file (atomic on most systems)
+            await fs.rename(tempFilePath, this.cacheFilePath);
+
+            this.lastLoaded = now;
+            logger.info('Saved ingredients to cache file', {
+                ingredientCount: Object.keys(this.memoryCache).length
+            });
+
+        } catch (error) {
+            logger.error('Error saving cache to file', { error: error.message });
+            // Clean up temp file if it exists
+            try {
+                await fs.unlink(this.cacheFilePath + '.tmp');
+            } catch (cleanupError) {
+                // Ignore cleanup errors
+            }
+        }
+    }
+
+    /**
+     * Get ingredient from cache (memory first, then file)
+     */
+    get(ingredientId) {
+        return this.memoryCache[ingredientId] || null;
+    }
+
+    getAll() {
+        return this.memoryCache;
+    }
+
+    /**
+     * Set ingredient in memory cache
+     */
+    set(ingredientId, data) {
+        this.memoryCache[ingredientId] = {
+            name: data.name,
+            component: data.component,
+            subIngredientNames: data.subIngredientNames || [],
+            allergen: data.allergen || []
+        };
+
+        // Auto-save to file after a short delay (debounced)
+        if (this.saveTimeout) {
+            clearTimeout(this.saveTimeout);
+        }
+        this.saveTimeout = setTimeout(async () => {
+            try {
+                await this.saveCacheToFile();
+            } catch (error) {
+                logger.warn('Auto-save failed', { error: error.message });
+            }
+        }, 1000); // Save after 1 second of inactivity
+    }
+
+    /**
+     * Add multiple ingredients to cache
+     */
+    setBatch(ingredientsMap) {
+        for (const [id, data] of Object.entries(ingredientsMap)) {
+            this.set(id, data);
+        }
+    }
+
+    /**
+     * Get cache statistics
+     */
+    getStats() {
+        const lastUpdatedEST = this.lastLoaded ?
+            this.lastLoaded.toLocaleString("en-US", { timeZone: "America/New_York" }) : null;
+
+        return {
+            totalIngredients: Object.keys(this.memoryCache).length,
+            lastUpdated: this.lastLoaded,
+            lastUpdatedEST: lastUpdatedEST,
+            ageHours: this.lastLoaded ? Math.round((Date.now() - this.lastLoaded.getTime()) / (60 * 60 * 1000)) : null,
+        };
+    }
+
+    /**
+     * Clear all caches (memory and file)
+     */
+    async clear() {
+        this.memoryCache = {};
+        this.lastLoaded = null;
+        try {
+            await fs.unlink(this.cacheFilePath);
+            logger.info('Cache file deleted');
+        } catch (error) {
+            // File might not exist, that's okay
+        }
+    }
+}
+
+module.exports = IngredientCacheManager;
+
+=== backend/cache/SiteContentCacheManager.js ===
+const fs = require('fs').promises;
+const path = require('path');
+const { logger } = require('../utils/logger');
+
+// File-backed cache for the marketing content the site reads from Airtable —
+// expert profiles, FAQs, and whatever <STAFF_NAME> edits next. One JSON file, one
+// key per content type, same load/save/clear shape as the dish caches so
+// startServer() and the nightly refresh treat it like the others.
+//
+// Why a file and not the old in-memory hourly cache: a restart used to mean
+// the first visitor to /experts waited on Airtable (and got nothing if the
+// rate limit was busy), and expert photos were Airtable's signed URLs, which
+// expire — so a cached page could show broken images. Photos are now
+// downloaded next to the dish images and served from disk.
+class SiteContentCacheManager {
+    constructor(cacheFilePath = './cache/site-content-cache.json') {
+        this.cacheFilePath = path.resolve(cacheFilePath);
+        this.memoryCache = {};   // { partners: [...], faqs: [...] }
+        this.updatedAt = {};     // { partners: ISO string, ... }
+        this.lastLoaded = null;
+        this.saveQueue = Promise.resolve();
+    }
+
+    async loadCacheFromFile() {
+        try {
+            try {
+                await fs.access(this.cacheFilePath);
+            } catch {
+                logger.info('No site content cache file found, will build one');
+                return {};
+            }
+            const parsed = JSON.parse(await fs.readFile(this.cacheFilePath, 'utf8'));
+            if (!parsed.content || typeof parsed.content !== 'object') {
+                logger.warn('Invalid site content cache structure, will rebuild');
+                return {};
+            }
+            this.memoryCache = { ...parsed.content };
+            this.updatedAt = { ...(parsed.updatedAt || {}) };
+            this.lastLoaded = new Date();
+            logger.info('Loaded site content cache', {
+                keys: Object.keys(this.memoryCache),
+                counts: Object.fromEntries(Object.entries(this.memoryCache).map(([k, v]) => [k, Array.isArray(v) ? v.length : 1])),
+            });
+            return this.memoryCache;
+        } catch (error) {
+            logger.error('Error loading site content cache', { error: error.message });
+            return {};
+        }
+    }
+
+    // Partners and FAQs refresh concurrently and share one temp file, so writes run one at a time.
+    saveCacheToFile() {
+        this.saveQueue = this.saveQueue.then(() => this.writeCacheFile());
+        return this.saveQueue;
+    }
+
+    async writeCacheFile() {
+        const tmp = `${this.cacheFilePath}.tmp`;
+        try {
+            await fs.writeFile(tmp, JSON.stringify({
+                version: '1.0',
+                updatedAt: this.updatedAt,
+                content: this.memoryCache,
+            }, null, 2), 'utf8');
+            await fs.rename(tmp, this.cacheFilePath);
+            this.lastLoaded = new Date();
+        } catch (error) {
+            logger.error('Error saving site content cache', { error: error.message });
+            try { await fs.unlink(tmp); } catch { /* nothing to clean */ }
+        }
+    }
+
+    get(key) {
+        return this.memoryCache[key] ?? null;
+    }
+
+    has(key) {
+        return this.memoryCache[key] != null;
+    }
+
+    async set(key, value) {
+        this.memoryCache[key] = value;
+        this.updatedAt[key] = new Date().toISOString();
+        await this.saveCacheToFile();
+    }
+
+    getStats() {
+        return Object.fromEntries(Object.keys(this.memoryCache).map((k) => [k, {
+            count: Array.isArray(this.memoryCache[k]) ? this.memoryCache[k].length : 1,
+            updatedAt: this.updatedAt[k] || null,
+        }]));
+    }
+
+    async clear() {
+        this.memoryCache = {};
+        this.updatedAt = {};
+        this.lastLoaded = null;
+        try { await fs.unlink(this.cacheFilePath); } catch { /* may not exist */ }
+    }
+}
+
+module.exports = SiteContentCacheManager;
+
+=== backend/server.js (lines 8-13) ===
+const IngredientCacheManager = require('./cache/IngredientCacheManager');
+const DishVariantsCacheManager = require('./cache/DishVariantsCacheManager');
+const DeliveryFeeCacheManager = require('./cache/DeliveryFeeCacheManager');
+const AvailableDishesCacheManager = require('./cache/AvailableDishesCacheManager');
+const AvailableVariantsCacheManager = require('./cache/AvailableVariantsCacheManager');
+const SiteContentCacheManager = require('./cache/SiteContentCacheManager');
+
+=== backend/server.js (lines 139-149) ===
+app.use(requestLogger);
+// No TTL on any of these — freshness is driven entirely by
+// scheduleNightlyCacheRefresh(), startup, and POST /api/refresh-cache, never by age.
+const ingredientCacheManager = new IngredientCacheManager('./cache/ingredient-cache.json');
+const dishVariantsCacheManager = new DishVariantsCacheManager('./cache/dish-variants-cache.json');
+const deliveryFeeCacheManager = new DeliveryFeeCacheManager('./cache/delivery-fee-cache.json');
+const taxRateCacheManager = new DeliveryFeeCacheManager('./cache/tax-rate-cache.json'); // generic key/value cache reused for zip -> tax rate
+const availableDishesCacheManager = new AvailableDishesCacheManager('./cache/available-dishes-cache.json');
+const siteContentCacheManager = new SiteContentCacheManager('./cache/site-content-cache.json');
+const availableVariantsCacheManager = new AvailableVariantsCacheManager('./cache/available-variants-cache.json');
+let CACHED_DELIVERY_DATES = null; // Set of 'YYYY-MM-DD' strings
+
+=== backend/server.js (lines 215-236) ===
+const getCachedDeliveryDates = async () => {
+    if (CACHED_DELIVERY_DATES && CACHED_DELIVERY_DATES.size > 0) {
+        logger.info('Using cached delivery dates', { count: CACHED_DELIVERY_DATES.size });
+        return CACHED_DELIVERY_DATES;
+    }
+
+    const allOrderRecords = await base('Open Orders').select({
+        view: OPEN_ORDERS_VIEW_ID,
+        fields: ['Delivery Date']
+    }).all();
+
+    const dates = new Set();
+    allOrderRecords.forEach(record => {
+        if (record.fields['Delivery Date']) {
+            dates.add(dayjs.tz(record.fields['Delivery Date'], 'America/New_York').format('YYYY-MM-DD'));
+        }
+    });
+
+    CACHED_DELIVERY_DATES = dates;
+    logger.info('Built and cached delivery dates', { count: dates.size });
+    return dates;
+};
+
+=== backend/server.js (lines 263-341) ===
+// Dish images are downloaded once and served from disk by nginx (see infra/nginx/meals.conf.template)
+// instead of being inlined as base64 into every dish, which had ballooned /api/orders responses
+// to 100+MB and was causing loads to fail on weaker mobile connections.
+const DISH_IMAGES_DIR = path.resolve('./cache/images');
+fsSync.mkdirSync(DISH_IMAGES_DIR, { recursive: true });
+const DISH_IMAGE_MIME_BY_EXT = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp' };
+// Fallback for local dev without nginx in front; prod serves this path from nginx instead.
+app.use('/dish-images', express.static(DISH_IMAGES_DIR));
+
+// Fetch all delivery fees as a map keyed by "#" field (composite: "zipCode | deliveryDay | deliveryTime")
+// File-backed cache, no TTL — see scheduleNightlyCacheRefresh(), same pattern as ingredient cache
+const getAllDeliveryFees = async () => {
+    try {
+        // Check memory/file cache first
+        const cached = deliveryFeeCacheManager.getAll();
+        if (cached) return cached;
+
+        // Cache miss — fetch from Airtable
+        logger.info('Fetching delivery fees from Airtable');
+        const records = await base('Delivery Fee').select({
+            fields: ['#', 'Delivery Cost']
+        }).all();
+        const feesMap = {};
+        records.forEach(record => {
+            // Stray spaces in Airtable's Zip Code would otherwise hide every slot for that zip.
+            const key = String(record.fields['#'] || '').split('|').map(part => part.trim()).join(' | ').toLowerCase();
+            const cost = Number(record.fields['Delivery Cost'] || 0);
+            if (key) feesMap[key] = cost;
+        });
+
+        // Save to cache
+        await deliveryFeeCacheManager.setAll(feesMap);
+        logger.info('Cached delivery fees', { entryCount: Object.keys(feesMap).length });
+
+        return feesMap;
+    } catch (error) {
+        logger.warn('Could not fetch delivery fees', { error: error.message });
+        return {};
+    }
+};
+
+// Fetch all tax rates as a map keyed by Zip Code, from the same 'Delivery Fee' table.
+// File-backed cache, no TTL — see scheduleNightlyCacheRefresh(), same pattern as delivery fee cache.
+const getAllTaxRates = async () => {
+    try {
+        const cached = taxRateCacheManager.getAll();
+        if (cached) return cached;
+
+        logger.info('Fetching tax rates from Airtable');
+        const records = await base('Delivery Fee').select({
+            fields: ['Zip Code', 'Tax Rate']
+        }).all();
+        const ratesMap = {};
+        records.forEach(record => {
+            const zip = (record.fields['Zip Code'] || '').toString().trim();
+            const rate = record.fields['Tax Rate'];
+            if (zip && rate !== undefined && rate !== null && !(zip in ratesMap)) {
+                ratesMap[zip] = Number(rate);
+            }
+        });
+
+        await taxRateCacheManager.setAll(ratesMap);
+        logger.info('Cached tax rates', { entryCount: Object.keys(ratesMap).length });
+
+        return ratesMap;
+    } catch (error) {
+        logger.warn('Could not fetch tax rates', { error: error.message });
+        return {};
+    }
+};
+
+// Looks up the tax rate for a zip code. Returns null if the zip isn't in our service area.
+const getTaxRateForZip = async (zip) => {
+    const z = String(zip || '').trim();
+    if (!z) return null;
+    const rates = await getAllTaxRates();
+    const rate = rates[z];
+    return typeof rate === 'number' && !Number.isNaN(rate) ? rate : null;
+};
+
+=== backend/server.js (lines 343-417) ===
+const getClientAllergiesIngredientIds = (clientAllergiesIdList) => {
+    if (!clientAllergiesIdList || clientAllergiesIdList.length === 0) return [];
+
+    const allergySet = new Set(clientAllergiesIdList);
+    const matchingIngredientIds = [];
+    const allIngredients = ingredientCacheManager.getAll();
+
+    for (const [ingredientId, data] of Object.entries(allIngredients)) {
+        if (data.allergen && data.allergen.some(id => allergySet.has(id))) {
+            matchingIngredientIds.push(ingredientId);
+        }
+    }
+    return matchingIngredientIds;
+}
+
+// Helper function to get ingredient name (variant label or ingredient name) from ID
+const getIngredientNameComponents = async (ingredientId) => {
+    if (!ingredientId) {
+        logger.warn('getIngredientNameComponents called with null/undefined ingredientId');
+        return { name: 'Null', component: 'Unknown' };
+    }
+    // 1. Check file cache first
+    let cachedData = ingredientCacheManager.get(ingredientId);
+    if (cachedData) {
+        return cachedData;
+    }
+
+    // 2. Fallback to API
+    try {
+        const ingredientRecords = await base('Ingredients').select({
+            filterByFormula: `RECORD_ID() = '${ingredientId}'`,
+            fields: ['Ingredient Name', 'USDA Name', 'Component', 'Variants Label', 'Allergen', 'Sub-ingredients Breakdown'],
+            maxRecords: 1
+        }).all();
+
+        // Check if we found any records
+        if (!ingredientRecords || ingredientRecords.length === 0) {
+            logger.warn('No ingredient found', { ingredientId });
+            const fallbackData = { name: `Unknown (${ingredientId})`, component: 'Unknown' };
+            ingredientCacheManager.set(ingredientId, fallbackData);
+            return fallbackData;
+        }
+
+        const ingredient = ingredientRecords[0];
+        const ingredientData = {
+            name:
+                ingredient.fields['Ingredient Name'] ||
+                ingredient.fields['USDA Name'] ||
+                `Unknown (${ingredientId})`,
+            component: ingredient.fields['Component'] || 'Unknown',
+            subIngredientNames: parseSubIngredientsBreakdown(ingredient.fields['Sub-ingredients Breakdown']),
+            allergen: ingredient.fields['Allergen'] || [],
+            variantsLabel: ingredient.fields['Variants Label'] || []
+        };
+
+        // 3. Save to cache
+        ingredientCacheManager.set(ingredientId, ingredientData);
+        return ingredientData;
+    } catch (err) {
+        logger.warn('Could not fetch ingredient data', {
+            ingredientId,
+            error: err.message
+        });
+        // Not cached: caches have no TTL, so a transient Airtable error would stick until a restart.
+        return { name: `Error Loading (${ingredientId})`, component: 'Unknown' };
+    }
+};
+
+const idsWithComponent = async (ingredientIds, component) => {
+    const matches = new Set();
+    for (const id of ingredientIds || []) {
+        if ((await getIngredientNameComponents(id)).component === component) matches.add(id);
+    }
+    return matches;
+};
+
+=== backend/server.js (lines 742-788) ===
+const getAllIngredientOptions = async (dishId, dishName, mealType, originalIngredientIds) => {
+    try {
+        const cacheKey = `${mealType}-${dishId}`;
+
+        // 1. Check dish variants cache manager
+        const dishVariants = dishVariantsCacheManager.get(cacheKey);
+        if (dishVariants) {
+            // Ensure isActive: false is set on all variant options
+            return {
+                sauceOptions: dishVariants.sauceOptions?.map(option => ({
+                    ...option,
+                    isActive: false
+                })) || [],
+                veggieOptions: dishVariants.veggieOptions?.map(option => ({
+                    ...option,
+                    isActive: false
+                })) || [],
+                starchOptions: dishVariants.starchOptions?.map(option => ({
+                    ...option,
+                    isActive: false
+                })) || [],
+                proteinOptions: dishVariants.proteinOptions?.map(option => ({
+                    ...option,
+                    isActive: false
+                })) || [],
+                garnishOptions: dishVariants.garnishOptions?.map(option => ({
+                    ...option,
+                    isActive: false
+                })) || []
+            };
+        }
+
+        // 2. If not in cache, compute from availableVariantsCacheManager and store it
+        const computedOptions = await computeDishVariantOptions(dishName, mealType, originalIngredientIds);
+        dishVariantsCacheManager.set(cacheKey, computedOptions);
+        return dishVariantsCacheManager.get(cacheKey);
+    } catch (error) {
+        logger.error('Error getting all ingredient options', { error });
+        return {
+            sauceOptions: [{ id: null, name: 'No Sauce', isActive: true }],
+            garnishOptions: [],
+            veggieOptions: [],
+            starchOptions: [],
+            proteinOptions: []
+        };
+    }
+}
+
+=== backend/server.js (lines 842-862) ===
+const getCachedVariants = async (forceRefresh = false) => {
+    try {
+        const cached = availableVariantsCacheManager.getAll();
+        if (cached.length > 0 && !forceRefresh) {
+            return cached;
+        }
+
+        const allVariants = await base('Variants').select({
+            filterByFormula: `{Availability} = TRUE()`
+        }).all();
+
+        await availableVariantsCacheManager.setAll(allVariants);
+        logger.info('Cached variants in memory', {
+            variantCount: allVariants.length
+        });
+        return availableVariantsCacheManager.getAll();
+    } catch (err) {
+        logger.warn('Could not cache variants', { error: err.message });
+        return availableVariantsCacheManager.getAll();
+    }
+};
+
+=== backend/server.js (lines 934-1068) ===
+// Pipeline 1: Get available dishes from Weekly Menu + Dishes table
+const getAvailableDishes = async (forceRefresh = false) => {
+    try {
+        // Check cache first — no age check: freshness comes from
+        // scheduleNightlyCacheRefresh(), startup, or an explicit forceRefresh,
+        // never from a customer request finding the cache "too old".
+        if (!forceRefresh) {
+            const cachedDishes = availableDishesCacheManager.getAll();
+            if (cachedDishes.length > 0) {
+                logger.info('Using cached available dishes', { dishCount: cachedDishes.length });
+                return cachedDishes;
+            }
+        }
+
+        // Step 1: Get active dishes from Products/Weekly Menu
+        // Every active week is cached; callers filter with isOnMenuForWeek so the menu switches at Tuesday noon, not at the next refresh.
+        const weeklyMenuRecords = await base('Products/ Weekly Menu').select({
+            filterByFormula: `AND({status} = 'active')`,
+            fields: ['Airtable ItemName', 'Internal Dish ID', 'Meals', 'Images (view only)', 'Price', '# of Parts', PRIVATE_DISH_FIELD, 'Skip Portioning', 'Add-On Category', 'Week of', 'Evergreen']
+        }).all();
+
+
+        logger.info('Found available dishes in weekly menu', {
+            dishCount: weeklyMenuRecords.length
+        });
+
+        // Step 2: For each dish, get ingredients from Dishes table
+        const availableDishes = [];
+
+        for (const menuItem of weeklyMenuRecords) {
+            const dishId = menuItem.fields['Internal Dish ID'];
+            const mealType = menuItem.fields['Meals'];
+            if (!dishId || !mealType) {
+                continue;
+            }
+
+            const dishIngredients = await base('Dishes').select({
+                filterByFormula: `AND({Dish ID} = ${dishId},SEARCH("${mealType}", {Type of Meal} & "") > 0, {Ingredient} != BLANK())`,
+                fields: ['Ingredient', 'Component (from Ingredient)', 'Part #']
+            }).all();
+            const partByIngredient = {};
+            for (const record of dishIngredients) {
+                for (const id of record.fields['Ingredient'] || []) partByIngredient[id] = Number(record.fields['Part #']) || 1;
+            }
+
+            // Extract ingredient IDs
+            const ingredientIds = dishIngredients
+                .map(record => record.fields['Ingredient'])
+                .flat()
+                .filter(Boolean);
+
+            // Get image bytes and save them to DISH_IMAGES_DIR rather than Airtable's own
+            // attachment URL, since that URL is signed and expires well within our cache TTL,
+            // which was causing dish images to silently break for customers mid-cache-lifetime.
+            const imageField = menuItem.fields['Images (view only)'];
+            const rawImageUrl = imageField && imageField[0]
+                ? (imageField[0].thumbnails?.large?.url || imageField[0].url)
+                : null;
+            let imageUrl = null;
+            if (rawImageUrl) {
+                try {
+                    const imageRes = await axios.get(rawImageUrl, { responseType: 'arraybuffer' });
+                    const contentType = imageRes.headers['content-type'] || 'image/jpeg';
+                    const ext = contentType.split('/')[1]?.split(';')[0] || 'jpg';
+                    const fileName = `${mealType}-${dishId}`.replace(/[^a-zA-Z0-9_-]/g, '_') + `.${ext}`;
+                    await fs.writeFile(path.join(DISH_IMAGES_DIR, fileName), Buffer.from(imageRes.data));
+                    imageUrl = `/dish-images/${fileName}`;
+                } catch (err) {
+                    logger.warn('Dish image download failed, dish will have no image', { dishId, error: err.message });
+                }
+            }
+
+            const totalOriginalVeggie = dishIngredients
+                .filter(record => record.fields['Component (from Ingredient)']?.[0] === 'Veggies')
+                .length;
+
+            let originalIngredients = [];
+            for (const ingredientId of ingredientIds) {
+                const ingredient = await getIngredientNameComponents(ingredientId);
+                originalIngredients.push({ id: ingredientId, name: ingredient.name || ingredientId, allergen: ingredient.allergen || [], part: partByIngredient[ingredientId] || 1 });
+            }
+
+            const skipPortioning = Boolean(menuItem.fields['Skip Portioning']);
+            const skipPortioningNutrition = skipPortioning ? await getSkipPortioningNutrition(dishId, mealType) : null;
+
+            const dishData = {
+                dishId: dishId,
+                itemName: menuItem.fields['Airtable ItemName'],
+                mealType: mealType,
+                originalIngredients: originalIngredients,
+                imageUrl: imageUrl,
+                isCore: true,
+                totalOriginalVeggie: totalOriginalVeggie,
+                price: menuItem.fields['Price'],
+                parts: menuItem.fields['# of Parts'] || null,
+                excludeFromSubscriptions: menuItem.fields[PRIVATE_DISH_FIELD] || false,
+                skipPortioning: skipPortioning,
+                skipPortioningNutrition: skipPortioningNutrition,
+                addOnCategories: menuItem.fields['Add-On Category'] || [],
+                weekOf: menuItem.fields['Week of'] || null,
+                evergreen: Boolean(menuItem.fields['Evergreen'])
+            };
+
+            availableDishes.push(dishData);
+
+            // Cache each dish keyed by mealType-dishId
+            availableDishesCacheManager.set(`${mealType}-${dishId}`, dishData, { deferSave: true });
+        }
+
+        await availableDishesCacheManager.saveCacheToFile();
+        logger.info('Built and cached available dishes', { dishCount: availableDishes.length });
+
+        return availableDishes;
+
+    } catch (error) {
+        const isTimeoutError = error.code === 'ETIMEDOUT' ||
+            error.message?.includes('ETIMEDOUT') ||
+            error.message?.includes('timeout') ||
+            error.cause?.code === 'ETIMEDOUT';
+
+        if (isTimeoutError) {
+            logger.error('Error fetching available dishes: Airtable API timeout after retries', {
+                error: error.message,
+                code: error.code,
+                cause: error.cause?.message
+            });
+        } else {
+            logger.error('Error fetching available dishes', {
+                error: error.message,
+                code: error.code,
+                stack: error.stack
+            });
+        }
+        return [];
+    }
+
+=== backend/server.js (lines 1211-1232) ===
+// ── Admin portal gate ────────────────────────────────────────────────────────
+// Weekly menu management (/api/admin/*) uses a shared password sent as the
+// X-Admin-Key header. Constant-time comparison; refuses everything when the
+// key isn't configured so the portal can't be open by accident.
+const isValidAdminKey = (req) => {
+    const configured = process.env.ADMIN_PORTAL_KEY || '';
+    if (!configured) return false;
+    const a = Buffer.from(String(req.headers['x-admin-key'] || ''));
+    const b = Buffer.from(configured);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
+const requireAdminPortal = (req, res, next) => {
+    if (!process.env.ADMIN_PORTAL_KEY) {
+        return res.status(503).json({ success: false, error: 'Admin portal is not configured on this server.' });
+    }
+    if (!isValidAdminKey(req)) {
+        logger.warn('Admin portal: rejected key', { ip: req.ip, path: req.path });
+        return res.status(401).json({ success: false, error: 'Wrong admin password.' });
+    }
+    next();
+};
+
+=== backend/server.js (lines 1242-1244) ===
+app.use('/api', (req, res, next) => {
+    const p = req.path;
+    // Public endpoints — no login required (storefront, quiz, guest checkout, marketing).
+
+=== backend/server.js (lines 1290-1294) ===
+    if (p === '/pending-changes' || p === '/create-checkout-session') {
+        return requireTokenOwnerOrNutritionist(req.body?.token)(req, res, next);
+    }
+    if (p === '/refresh-cache' || p === '/refresh-cache/status') return requireInternalKey(req, res, next);
+    if (p === '/subscriptions/calculate-billing-run' || p === '/subscriptions/charge-billing-run' || p === '/subscriptions/charge-billing-run/status') return requireInternalKey(req, res, next);
+
+=== backend/server.js (lines 1307-1444) ===
+// ── Site content from Airtable: experts + FAQs ─────────────────────────────
+// Public pages <STAFF_NAME> edits in Airtable. Both are read into the file-backed
+// site content cache (./cache/site-content-cache.json) at boot, on the 3am
+// refresh and on the admin refresh — never on a customer request. The routes
+// below only ever serve the cache, so a cold Airtable or a hit rate limit
+// can't take the Experts or FAQ page down; the previous in-memory hourly
+// cache did exactly that after every restart.
+const PARTNERS_TABLE = process.env.PARTNERS_TABLE || 'List of RDs';
+const FAQS_TABLE = process.env.FAQS_TABLE || 'FAQs';
+const joinCredentials = (val) => (Array.isArray(val) ? val.filter(Boolean).join(', ') : (val || ''));
+const firstAttachment = (val) => {
+    if (!val) return null;
+    if (typeof val === 'string') return { url: val.trim() || null, type: '' };
+    if (Array.isArray(val)) {
+        const a = val[0];
+        if (!a) return null;
+        if (typeof a === 'string') return { url: a.trim() || null, type: '' };
+        // Thumbnail like the dish images: originals run to several MB for a 200px circle.
+        return { url: a?.thumbnails?.large?.url || a.url || null, type: a.type || '', id: a.id || '' };
+    }
+    if (typeof val === 'object' && val.url) return { url: val.url, type: val.type || '', id: val.id || '' };
+    return null;
+};
+
+// Expert photos go next to the dish images and are served from the same
+// /dish-images path (nginx already fronts it in prod, CRA proxies it in dev).
+// Airtable's attachment URLs are signed and expire in hours, so caching those
+// strings meant a page that looked fine at refresh time and 404'd its photos
+// later. If the download fails we keep the previously cached file, since a
+// signed URL would expire long before the next refresh.
+async function cacheExpertPhoto(slug, attachment, previousPhoto) {
+    if (!attachment?.url) return null;
+    try {
+        const res = await axios.get(attachment.url, { responseType: 'arraybuffer', timeout: 15000 });
+        const contentType = res.headers['content-type'] || attachment.type || 'image/jpeg';
+        const ext = contentType.split('/')[1]?.split(';')[0] || 'jpg';
+        const fileName = `expert-${slug}`.replace(/[^a-zA-Z0-9_-]/g, '_') + `.${ext}`;
+        await fs.writeFile(path.join(DISH_IMAGES_DIR, fileName), Buffer.from(res.data));
+        // nginx caches /dish-images for 30d; Airtable gives a replaced file a new id.
+        const version = attachment.id ? `?v=${encodeURIComponent(attachment.id)}` : '';
+        return `/dish-images/${fileName}${version}`;
+    } catch (err) {
+        logger.warn('Expert photo download failed, keeping previous photo', { slug, error: err.message });
+        return previousPhoto?.startsWith('/dish-images/') ? previousPhoto : null;
+    }
+}
+
+// Reads List of RDs → the shape /api/partners serves. Only rows with "Show on
+// Site" ticked, in Order. The table is also the partner CRM and the quiz's RD
+// list (SFLANDING-64), so most rows never appear here.
+async function refreshPartnersCache() {
+    const records = await base(PARTNERS_TABLE).select({
+        filterByFormula: '{Show on Site}',
+        sort: [{ field: 'Order', direction: 'asc' }],
+    }).all();
+    const previousPhotos = new Map((siteContentCacheManager.get('partners') || []).map((p) => [p.slug || p.name, p.photo]));
+    const partners = [];
+    for (const r of records) {
+        const f = r.fields;
+        const slug = f['Slug (site key)'] || f['Slug'] || '';
+        // List of RDs splits the name; the old table had a single "Name".
+        const name = f['Name'] || [f['First Name'], f['Last Name']].filter(Boolean).join(' ').trim();
+        partners.push({
+            order: f['Order'] || 0,
+            name,
+            // "Site Credentials" is the clean list for the site; the CRM's
+            // "Credentials" field is a mess of combined options.
+            credentials: joinCredentials(f['Site Credentials'] || f['Credentials']),
+            bio: f['Bio'] || '',
+            specialty: f['Specialty / Focus'] || f['Specialty'] || '',
+            photo: await cacheExpertPhoto(slug || name, firstAttachment(f['Photo']), previousPhotos.get(slug || name)),
+            profileUrl: f['Profile Link'] || '',
+            slug,
+            // Profile page (/experts/<slug>, SFLANDING-120). Ported from the
+            // old site's RD pages into List of RDs so <STAFF_NAME> edits them in
+            // Airtable. Paragraphs are blank-line separated.
+            headline: f['Profile Headline'] || '',
+            profileBio: f['Profile Bio'] || '',
+            website: f['Website'] || '',
+            contactUrl: f['Contact Link'] || '',
+            article: f['Article Title'] ? {
+                title: f['Article Title'],
+                blurb: f['Article Blurb'] || '',
+                url: f['Article URL'] || '',
+                // When filled, the article is hosted at /experts/<slug>/article
+                // instead of linking out. Same light markup as FAQ answers.
+                content: f['Article Content'] || '',
+            } : null,
+            quote: f['Quote'] || '',
+        });
+    }
+    await siteContentCacheManager.set('partners', partners);
+    logger.info('Partners cache refreshed', { count: partners.length, baseId: process.env.AIRTABLE_BASE_ID });
+    return partners;
+}
+
+// Reads the FAQs table → ordered sections of {q, a}. Answers are light
+// markup (blank-line paragraphs, "- " bullets, "1. " steps, "## " headings,
+// [text](url) links) that the FAQ page renders; see the field description
+// in Airtable. Section order follows the first appearance of each section
+// when sorted by Order, so <STAFF_NAME> controls both with one column.
+async function refreshFaqsCache() {
+    const records = await base(FAQS_TABLE).select({
+        filterByFormula: '{Show on Site}',
+        sort: [{ field: 'Order', direction: 'asc' }],
+    }).all();
+    const sections = [];
+    for (const r of records) {
+        const f = r.fields;
+        const q = String(f['Question'] || '').trim();
+        if (!q) continue;
+        const title = String(f['Section'] || 'FAQs').trim();
+        let section = sections.find((s) => s.title === title);
+        if (!section) { section = { title, items: [] }; sections.push(section); }
+        section.items.push({ q, a: String(f['Answer'] || '').trim() });
+    }
+    await siteContentCacheManager.set('faqs', sections);
+    logger.info('FAQs cache refreshed', { sections: sections.length, questions: records.length });
+    return sections;
+}
+
+// Both refreshers, independently — one table failing shouldn't blank the other.
+async function refreshSiteContentCache() {
+    const results = await Promise.allSettled([refreshPartnersCache(), refreshFaqsCache()]);
+    results.forEach((r, i) => {
+        if (r.status === 'rejected') {
+            logger.error(`Site content refresh failed: ${i === 0 ? 'partners' : 'faqs'}`, { error: r.reason?.message });
+        }
+    });
+}
+
+app.get('/api/partners', (req, res) => {
+    res.json({ partners: siteContentCacheManager.get('partners') || [] });
+});
+
+app.get('/api/faqs', (req, res) => {
+    res.json({ sections: siteContentCacheManager.get('faqs') || [] });
+});
+
+=== backend/server.js (lines 1660-1720) ===
+// Refresh cache endpoint: responds 202 immediately so nginx's 60s proxy timeout can't 504 it
+let cacheRefreshPromise = null;
+let lastCacheRefresh = { status: 'idle' };
+
+function getCacheStats() {
+    return {
+        ingredientCacheStats: ingredientCacheManager.getStats(),
+        availableDishesCacheStats: availableDishesCacheManager.getStats(),
+        dishVariantsCacheStats: dishVariantsCacheManager.getStats(),
+        availableVariantsCacheStats: availableVariantsCacheManager.getStats(),
+        deliveryFeeCacheStats: deliveryFeeCacheManager.getStats(),
+        taxRateCacheStats: taxRateCacheManager.getStats(),
+        siteContentCacheStats: siteContentCacheManager.getStats()
+    };
+}
+
+async function runCacheRefresh() {
+    const startedAt = new Date().toISOString();
+    lastCacheRefresh = { status: 'running', startedAt };
+
+    try {
+        // Refresh ingredient cache first (other caches depend on it)
+        await refreshIngredientCache();
+
+        // Clear and refresh remaining caches in parallel
+        await availableDishesCacheManager.clear();
+        CACHED_DELIVERY_DATES = null;
+        await Promise.all([
+            refreshDishVariantsCache(), // refreshes variants internally before rebuilding dish variants
+            deliveryFeeCacheManager.clear().then(() => getAllDeliveryFees()),
+            taxRateCacheManager.clear().then(() => getAllTaxRates()),
+            getCachedDeliveryDates(),
+            getAllergiesDietRecords({ refresh: true }),
+            getAvailableDishes(true),
+            getAddOnCategoryOrder({ refresh: true }),
+            refreshSiteContentCache(),
+        ]);
+
+        lastCacheRefresh = { status: 'success', startedAt, finishedAt: new Date().toISOString() };
+        logger.info('Manual cache refresh completed', lastCacheRefresh);
+    } catch (error) {
+        lastCacheRefresh = { status: 'error', startedAt, finishedAt: new Date().toISOString(), error: error.message };
+        logger.error('Error during manual cache refresh', { error: error.message });
+    } finally {
+        cacheRefreshPromise = null;
+    }
+}
+
+app.post('/api/refresh-cache', (req, res) => {
+    if (cacheRefreshPromise) {
+        return res.status(202).json({ success: true, message: 'Cache refresh already in progress', ...lastCacheRefresh });
+    }
+
+    logger.info('Manual cache refresh triggered');
+    cacheRefreshPromise = runCacheRefresh();
+    res.status(202).json({ success: true, message: 'Cache refresh started', ...lastCacheRefresh });
+});
+
+app.get('/api/refresh-cache/status', (req, res) => {
+    res.json({ ...lastCacheRefresh, ...getCacheStats() });
+});
+
+=== backend/server.js (lines 5787-5812) ===
+// —— Allergies Diet cache (Airtable <REDACTED_AIRTABLE_ID>) ——
+let allergiesDietCache = null;
+
+// Single-flight; refresh keeps serving the old list (full read is slow and rate-limited).
+let allergiesDietInflight = null;
+async function getAllergiesDietRecords({ refresh = false } = {}) {
+    if (allergiesDietCache && !refresh) {
+        return allergiesDietCache;
+    }
+    if (!allergiesDietInflight) {
+        allergiesDietInflight = (async () => {
+            const records = await base('Allergies Diet').select({
+                fields: ['Allergy to/ (As) Diet Type', 'optionForQuestion', 'Check'],
+                pageSize: 100,
+            }).all();
+            allergiesDietCache = records.map((r) => ({
+                id: r.id,
+                name: String(r.fields['Allergy to/ (As) Diet Type'] || '').trim(),
+                isQuizOption: Boolean(r.fields.optionForQuestion?.length),
+                isChecked: Boolean(r.fields.Check),
+            })).filter((r) => r.name);
+            return allergiesDietCache;
+        })().finally(() => { allergiesDietInflight = null; });
+    }
+    return allergiesDietInflight;
+}
+
+=== backend/server.js (lines 8173-8233) ===
+// ── Ingredient names for order history ──────────────────────────────────────
+// Resolves the DISTINCT ids across the whole payload rather than per line:
+// getIngredientNameComponents() is one sequential lookup per id with a live
+// query per cache miss, which took ~10s on a cold cache here.
+//
+// Write-backs use its exact entry shape — a partial one would be a cache hit
+// for the allergy filters, which read `.allergen`, and make an allergenic
+// ingredient look safe.
+const INGREDIENT_BATCH_SIZE = 50;
+const INGREDIENT_LOOKUP_CAP = 600;
+
+async function resolveIngredientNames(ids) {
+    const byId = new Map();
+    const misses = [];
+    for (const id of new Set(ids)) {
+        const hit = ingredientCacheManager.get(id);
+        if (hit) byId.set(id, hit);
+        else misses.push(id);
+    }
+
+    // Past the cap the remaining names are omitted rather than chased.
+    const toFetch = misses.slice(0, INGREDIENT_LOOKUP_CAP);
+    if (misses.length > toFetch.length) {
+        logger.warn('Ingredient lookup capped for order history', {
+            requested: misses.length, fetched: toFetch.length,
+        });
+    }
+
+    const chunks = [];
+    for (let i = 0; i < toFetch.length; i += INGREDIENT_BATCH_SIZE) {
+        chunks.push(toFetch.slice(i, i + INGREDIENT_BATCH_SIZE));
+    }
+
+    const fetched = {};
+    await Promise.all(chunks.map(async (chunk) => {
+        try {
+            const records = await selectResilient('Ingredients', {
+                filterByFormula: `OR(${chunk.map((id) => `RECORD_ID()='${id}'`).join(',')})`,
+                fields: ['Ingredient Name', 'USDA Name', 'Component', 'Variants Label', 'Allergen', 'Sub-ingredients Breakdown'],
+            });
+            for (const r of records) {
+                const data = {
+                    name: r.fields['Ingredient Name'] || r.fields['USDA Name'] || '',
+                    component: r.fields['Component'] || 'Unknown',
+                    subIngredientNames: parseSubIngredientsBreakdown(r.fields['Sub-ingredients Breakdown']),
+                    allergen: r.fields['Allergen'] || [],
+                    variantsLabel: r.fields['Variants Label'] || [],
+                };
+                if (!data.name) continue;
+                byId.set(r.id, data);
+                fetched[r.id] = data;
+            }
+        } catch (e) {
+            // A missing name costs a line of detail, not the dashboard.
+            logger.warn('Ingredient batch lookup failed', { error: e.message, count: chunk.length });
+        }
+    }));
+
+    if (Object.keys(fetched).length) ingredientCacheManager.setBatch(fetched);
+    return byId;
+}
+
+=== backend/server.js (lines 8297-8315) ===
+// Short-TTL cache for account-overview/payment-history/family-members — the
+// account panel re-fetches all three on every open. Routes that mutate this
+// data call invalidateAccountPanelCache() so a save is never masked by a hit.
+const ACCOUNT_PANEL_CACHE_TTL_MS = 30 * 1000;
+const accountOverviewCache = new Map(); // token -> { data, ts }
+const paymentHistoryCache = new Map();
+const familyMembersCache = new Map();
+
+function getAccountPanelCache(cache, token) {
+    const hit = cache.get(token);
+    return hit && (Date.now() - hit.ts) < ACCOUNT_PANEL_CACHE_TTL_MS ? hit.data : null;
+}
+function setAccountPanelCache(cache, token, data) {
+    cache.set(token, { data, ts: Date.now() });
+}
+function invalidateAccountPanelCache(token) {
+    accountOverviewCache.delete(token);
+    familyMembersCache.delete(token);
+}
+
+=== backend/server.js (lines 11469-11480) ===
+// Publish: rebuild the dish cache so the storefront reflects the edits now
+// rather than at the next scheduled refresh.
+app.post('/api/admin/publish', async (req, res) => {
+    try {
+        await availableDishesCacheManager.clear();
+        const dishes = await getAvailableDishes(true);
+        res.json({ success: true, activeDishes: dishes.length });
+    } catch (error) {
+        logger.error('Admin publish failed', { error: error.message });
+        res.status(500).json({ success: false, error: 'Publish failed — menu cache not refreshed.' });
+    }
+});
+
+=== backend/server.js (lines 11508-11685) ===
+/**
+ * Batch fetch ingredient data and rebuild cache
+ */
+async function refreshIngredientCache() {
+    logger.info('Starting ingredient cache refresh');
+
+    try {
+        //delete the cache file
+        try {
+            await fs.unlink('./cache/ingredient-cache.json');
+        } catch (e) {
+            if (e.code !== 'ENOENT') throw e; // ignore "file not found"
+        }
+
+        // Batch fetch all ingredients
+        const batchResults = {};
+        const batchSize = 50; // Airtable API limit
+
+        const filterFormula = `AND(NOT({Component} = BLANK()), {Component} != 'Unknown')`;
+        const records = await base('Ingredients').select({
+            filterByFormula: filterFormula,
+            fields: ['Ingredient Name', 'USDA Name', 'Component', 'Sub-ingredients Breakdown', 'Allergen', 'Variants Label']
+        }).all();
+
+        for (let i = 0; i < records.length; i += batchSize) {
+            const batch = records.slice(i, i + batchSize);
+
+            try {
+                batch.forEach(record => {
+                    const ingredientName = record.fields['Ingredient Name'] || record.fields['USDA Name'];
+                    batchResults[record.id] = {
+                        name: ingredientName || 'Unknown Ingredient',
+                        component: record.fields['Component'] || 'Unknown',
+                        subIngredientNames: parseSubIngredientsBreakdown(record.fields['Sub-ingredients Breakdown']),
+                        allergen: record.fields['Allergen'] || [],
+                        variantsLabel: record.fields['Variants Label'] || []
+                    };
+                });
+
+            } catch (error) {
+                logger.warn('Error fetching batch', {
+                    batchStart: i,
+                    batchEnd: i + batchSize,
+                    error: error.message
+                });
+            }
+        }
+
+        // Update cache with fetched data
+        ingredientCacheManager.setBatch(batchResults);
+        await ingredientCacheManager.saveCacheToFile();
+
+        logger.info('Cache refresh completed', {
+            refreshedCount: Object.keys(batchResults).length
+        });
+
+    } catch (error) {
+        logger.error('Error during cache refresh', { error: error.message });
+    }
+}
+
+async function refreshDishVariantsCache() {
+    logger.info('Starting dish variants cache refresh');
+
+    try {
+        //delete the cache file
+        try {
+            await fs.unlink('./cache/dish-variants-cache.json');
+        } catch (e) {
+            if (e.code !== 'ENOENT') throw e; // ignore "file not found"
+        }
+
+        // Step 1: Refresh availableVariantsCacheManager from Airtable
+        await getCachedVariants(true);
+        logger.info('Refreshed variants from Airtable', { variantCount: availableVariantsCacheManager.getAll().length });
+
+        // Step 2: Fetch all available dishes from Airtable
+        const availableDishes = await getAvailableDishes();
+        if (availableDishes.length === 0) {
+            logger.warn('No available dishes found, skipping cache refresh');
+            return;
+        }
+
+        logger.info('Fetched available dishes for cache refresh', { dishCount: availableDishes.length });
+
+        // Step 3: Clear existing cache
+        dishVariantsCacheManager.memoryCache = {};
+
+        // Step 4: Build cache for each dish using getAllIngredientOptions logic
+        let refreshedCount = 0;
+        let errorCount = 0;
+
+        for (const dish of availableDishes) {
+            try {
+                const { dishId, mealType, itemName: dishName, originalIngredients } = dish;
+                const cacheKey = `${mealType}-${dishId}`;
+                const originalIngredientIds = originalIngredients.map(ing => ing.id);
+
+                // Build variant options using the shared computeDishVariantOptions logic
+                const computedOptions = await computeDishVariantOptions(dishName, mealType, originalIngredientIds);
+                dishVariantsCacheManager.set(cacheKey, computedOptions);
+
+                refreshedCount++;
+
+            } catch (error) {
+                logger.warn('Error building cache for dish', {
+                    dishName: dish.itemName,
+                    mealType: dish.mealType,
+                    error: error.message
+                });
+                errorCount++;
+            }
+        }
+
+        // Step 5: Save cache to file
+        await dishVariantsCacheManager.saveCacheToFile();
+
+        logger.info('Dish variants cache refresh completed', {
+            refreshedCount,
+            errorCount,
+            totalEntries: Object.keys(dishVariantsCacheManager.memoryCache).length
+        });
+
+    } catch (error) {
+        logger.error('Error during dish variants cache refresh', { error: error.message });
+    }
+}
+
+// Runs the full cache refresh once a day at 3am America/New_York instead of on
+// a rolling interval. Rebuilding now also downloads every dish's image bytes
+// (see getAvailableDishes), which can take minutes — a rolling timer can land
+// that on whichever customer's request happens to hit right after it fires, at
+// any hour. 3am is picked as a low-traffic window instead.
+// Tuesdays run at 12:25 instead, after the noon menu switchover and its 20-minute edit grace,
+// so a new menu entered in Airtable early doesn't go live before the old week closes.
+const refreshTimeOn = (day) => (day.day() === DAY_INDEX.tuesday
+    ? day.hour(12).minute(25)
+    : day.hour(3).minute(0)).second(0).millisecond(0);
+
+function scheduleNightlyCacheRefresh() {
+    const now = dayjs().tz('America/New_York');
+    let next = refreshTimeOn(now);
+    if (!next.isAfter(now)) next = refreshTimeOn(now.add(1, 'day'));
+    const delayMs = next.diff(now);
+
+    logger.info('Next scheduled cache refresh', {
+        at: next.format('YYYY-MM-DD HH:mm z'),
+        inHours: (delayMs / (60 * 60 * 1000)).toFixed(1),
+    });
+
+    setTimeout(async () => {
+        try {
+            logger.info('Scheduled cache refresh triggered', { at: dayjs().tz('America/New_York').format('ddd HH:mm') });
+            await refreshIngredientCache();
+            await availableDishesCacheManager.clear();
+            await deliveryFeeCacheManager.clear();
+            await taxRateCacheManager.clear();
+            CACHED_DELIVERY_DATES = null;
+            await Promise.all([
+                refreshDishVariantsCache(), // refreshes variants internally before rebuilding dish variants
+                getCachedDeliveryDates(),
+                getAllDeliveryFees(),
+                getAllTaxRates(),
+                getAllergiesDietRecords({ refresh: true }),
+                // Rebuild now, during the low-traffic window, rather than
+                // leaving the cache empty for whichever customer request
+                // arrives first and making them wait through the rebuild.
+                getAvailableDishes(true),
+                getAddOnCategoryOrder({ refresh: true }),
+                refreshSiteContentCache(),
+            ]);
+        } catch (refreshError) {
+            logger.error('Scheduled cache refresh failed — keeping existing cache', { error: refreshError.message });
+        } finally {
+            scheduleNightlyCacheRefresh();
+        }
+    }, delayMs);
+}
+
+=== backend/server.js (lines 11727-11804) ===
+async function startServer() {
+    // Cache warm-up is best-effort. A failure here (most often an Airtable
+    // permission/network problem) used to kill the process before app.listen,
+    // so a bad token meant "no server at all" rather than "a server that can't
+    // reach Airtable". Boot regardless and let individual requests report the
+    // real error — local dev in particular shouldn't be blocked by Airtable.
+    let warmUpFailed = null;
+    try {
+        logger.info('Starting server initialization');
+        // Refresh ingredient cache first (other caches depend on it)
+        await refreshIngredientCache();
+
+        // Load remaining caches in parallel. None of these have a time-based
+        // check anymore — if loading from file leaves one empty (no file yet,
+        // or a first-ever boot), build it now, before app.listen() starts
+        // accepting traffic, rather than leaving it empty for whichever
+        // customer request happens to hit it first.
+        await Promise.all([
+            availableDishesCacheManager.loadCacheFromFile().then(async () => {
+                await refreshDishVariantsCache(); // refreshes variants internally before rebuilding dish variants
+                if (availableDishesCacheManager.getAll().length === 0) {
+                    await getAvailableDishes(true);
+                }
+            }),
+            availableVariantsCacheManager.loadCacheFromFile(),
+            deliveryFeeCacheManager.loadCacheFromFile().then(async () => {
+                if (!deliveryFeeCacheManager.getAll()) await getAllDeliveryFees();
+            }),
+            taxRateCacheManager.loadCacheFromFile().then(async () => {
+                if (!taxRateCacheManager.getAll()) await getAllTaxRates();
+            }),
+            getCachedDeliveryDates(),
+            getAllergiesDietRecords(),
+            // Experts + FAQs: serve the file copy straight away, and only go to
+            // Airtable when there isn't one yet — the nightly job keeps it fresh.
+            siteContentCacheManager.loadCacheFromFile().then(async () => {
+                if (!siteContentCacheManager.has('partners') || !siteContentCacheManager.has('faqs')) {
+                    await refreshSiteContentCache();
+                }
+            }),
+        ]);
+    } catch (error) {
+        warmUpFailed = error;
+        logger.error('Cache warm-up failed — starting anyway in degraded mode', {
+            error: error.message,
+            hint: /not authorized|NOT_AUTHORIZED|403/i.test(String(error?.message))
+                ? 'Airtable rejected the request: check AIRTABLE_KEY has access to AIRTABLE_BASE_ID '
+                + '(airtable.com/create/tokens → the token → Access → add the base).'
+                : undefined,
+        });
+    }
+
+    try {
+        // Start the server
+        app.listen(PORT, HOST, () => {
+            if (warmUpFailed) {
+                logger.warn('⚠️  Running in DEGRADED mode — menu/dish data is unavailable until Airtable access is fixed.');
+            }
+            logger.info('Nutrition-aware server running', { port: PORT });
+            logger.info('Ingredient cache stats', ingredientCacheManager.getStats());
+            logger.info('Available dishes cache stats', availableDishesCacheManager.getStats());
+            logger.info('Dish variants cache stats', dishVariantsCacheManager.getStats());
+            logger.info('Available variants cache stats', availableVariantsCacheManager.getStats());
+            logger.info('Delivery fee cache stats', deliveryFeeCacheManager.getStats());
+            logger.info('Tax rate cache stats', taxRateCacheManager.getStats());
+            logger.info('Site content cache stats', siteContentCacheManager.getStats());
+        });
+
+        scheduleNightlyCacheRefresh();
+        // Off for now: Streamlit triggers charge-billing-run manually with `now`. Enabling it charges 30 min after each cutoff.
+        // scheduleBillingRuns();
+    } catch (error) {
+        logger.error('Error starting server', { error });
+        process.exit(1);
+    }
+}
+
+startServer();
+
+=== backend/middleware/auth.js (lines 333-341) ===
+// Guard for internal server-to-server calls (deploy script, cron, etc.).
+const requireInternalKey = (req, res, next) => {
+    const expected = process.env.INTERNAL_API_KEY;
+    const provided = req.headers['x-internal-key'];
+    if (!expected || provided !== expected) {
+        return res.status(403).json({ error: 'Forbidden' });
+    }
+    next();
+};
+
+=== infra/nginx/meals.conf.template (lines 88-98) ===
+    }
+
+    # ------------------------
+    # Dish images (downloaded once by the backend, served directly from disk —
+    # see backend/server.js's DISH_IMAGES_DIR)
+    # ------------------------
+    location /dish-images/ {
+        alias <REDACTED_DEPLOY_PATH>/backend/cache/images/;
+        expires 30d;
+        add_header Cache-Control "public, max-age=2592000";
+    }
+
+=== .gitignore (cache-related lines only) ===
+# Cache
+.cache
+backend/cache/*.json
+backend/cache/*.json.bak
+*.cache
+backend/cache/images/
+backend/cache/dynamodb-local/
+backend/cache/airtable-sync-state.json
+backend/cache/airtable-sync.lock
+backend/cache/ingredient-names.json
+
